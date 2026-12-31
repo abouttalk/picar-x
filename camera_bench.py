@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PiCar · camera bench 2.0.1. No chassis, rangefinder, global HAT reset or trigger driver.
+"""PiCar · camera bench 2.1. No chassis, rangefinder, global HAT reset or trigger driver.
 
 Pi:   python3 camera_bench.py  (forward localhost:8080 with VS Code)
 Mac:  python3 camera_bench.py  (uses the SSH alias picar and ~/picar-x on the Pi)
@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,6 +35,13 @@ LIMITS = ((-32.0, 32.0), (-22.0, 14.0))
 ACQUIRE, HOLD, NEED = 0.48, 0.32, 5
 STALE, LEASE, IDLE, SESSION = 0.38, 1.1, 12.0, 90.0
 CLOCK = time.monotonic
+
+
+def sensor_clock_ns():
+    """Linux libcamera timestamps use boot time. Offline tests may run on macOS."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    return time.monotonic_ns()
 
 
 def clamp(x, lo, hi):
@@ -58,13 +65,11 @@ class Box:
         return [self.x, self.y, self.w, self.h, round(self.score, 4), self.why]
 
 
-def decode(outputs, size, roi=(0, 0, W, H), yx=False):
-    """Decode this project's post-processed XYXY RPK. Ignore padding beyond count."""
+def unpack_outputs(outputs):
+    """Validate the RPK once. Values in the padding are unspecified."""
     import numpy as np
 
-    if outputs is None:
-        return [], 0, "NO TENSOR"
-    if len(outputs) < 3 or min(size) <= 0:
+    if len(outputs) < 3:
         raise ValueError("RPK layout")
     coords = np.asarray(outputs[0][0], float)
     scores = np.asarray(outputs[1][0], float).ravel()
@@ -82,8 +87,6 @@ def decode(outputs, size, roi=(0, 0, W, H), yx=False):
         if len(count) != 1 or not 0 <= count[0] <= total or count[0] != int(count[0]):
             raise ValueError("RPK count")
         n = int(count[0])
-    if n == 0:
-        return [], 0, "EMPTY"
     b, s, c = coords[:n], scores[:n], classes[:n]
     if (
         not np.isfinite(b).all()
@@ -93,6 +96,50 @@ def decode(outputs, size, roi=(0, 0, W, H), yx=False):
         or np.any(c != np.floor(c))
     ):
         raise ValueError("RPK values")
+    return b, s, c, bool(not n and np.any(scores > 0))
+
+
+def box_issue(x, y, w, h, roi, image=None, frame=(W, H)):
+    """Conservative checks for full, upright figurines. No colour or skin classifier."""
+    ox, oy, rw, rh = roi
+    if (x <= max(0, ox) + 5 or x + w >= min(frame[0], ox + rw) - 5) and (
+        y <= max(0, oy) + 5 or y + h >= min(frame[1], oy + rh) - 5
+    ):
+        return "CORNER"
+    if h < 1.15 * w:
+        return "WIDE"
+    if image is None:
+        return ""
+    import numpy as np
+
+    # Exclude the edges of the box and the bottom where a hand often enters.
+    # The green channel is independent of RGB/BGR layout. Average 2x2 cells to
+    # suppress sensor noise before measuring contrast at adjacent cells.
+    patch = image[y + h // 10 : y + 4 * h // 5, x + w // 6 : x + w - w // 6, 1]
+    rows, cols = patch.shape[0] // 2, patch.shape[1] // 2
+    if min(rows, cols) < 3:
+        return "DETAIL"
+    plane = patch[: 2 * rows, : 2 * cols].astype(np.int16)
+    sums = plane[::2, ::2] + plane[::2, 1::2] + plane[1::2, ::2] + plane[1::2, 1::2]
+    # Rough contrast check, not a calibrated focus measurement.
+    edges = sum(
+        np.count_nonzero(np.abs(np.diff(sums, axis=axis)) >= 4 * 18) for axis in (0, 1)
+    )
+    return "DETAIL" if edges < max(3, sums.size // 100) else ""
+
+
+def decode(outputs, size, roi=(0, 0, W, H), yx=False, image=None):
+    """Map valid XYXY detections back into the current preview."""
+    import numpy as np
+
+    if outputs is None:
+        return [], 0, "NO TENSOR"
+    if min(size) <= 0:
+        raise ValueError("RPK size")
+    b, s, c, _ = unpack_outputs(outputs)
+    n = len(s)
+    if not n:
+        return [], 0, "EMPTY"
     if yx:
         b = b[:, [1, 0, 3, 2]]
     ox, oy, rw, rh = roi
@@ -115,12 +162,8 @@ def decode(outputs, size, roi=(0, 0, W, H), yx=False):
             why = "SMALL"
         elif not 0.65 < h / w < 4.4 or w > W * 0.85 or w * h > W * H * 0.55:
             why = "SHAPE"
-        # Boxes clipped by two adjacent boundaries have unreliable centres.
-        # Test the network crop and the image, including quantization at 320 px.
-        elif (x <= max(0, ox) + 5 or x2 >= min(W, ox + rw) - 5) and (
-            y <= max(0, oy) + 5 or y2 >= min(H, oy + rh) - 5
-        ):
-            why = "CORNER"
+        else:
+            why = box_issue(x, y, w, h, roi, image if s[i] >= 0.25 else None)
         out.append(Box(x, y, w, h, float(s[i]), why))
     out.sort(key=lambda z: z.score, reverse=True)
     if out:
@@ -158,16 +201,19 @@ class Tracker:
         self.hits = 0
         self.locked = False
         self.trusted = False
-        self.shape_jump = None
+        self.strong_box = None
         self.previous = []
         self.visible = []
 
     def step(self, boxes, now):
         self.trusted = False
-        if now <= self.last_input:
+        if not math.isfinite(now) or now <= self.last_input:
+            self.visible = []
             return None
-        if now - self.seen > (0.33 if self.locked else 0.18) or (
-            self.locked and now - self.strong > 0.55
+        if (
+            now - self.seen > (0.33 if self.locked else 0.18)
+            or now - self.strong > (0.55 if self.locked else 0.30)
+            or now - self.last_input > 0.22
         ):
             self.__init__()
         self.last_input = now
@@ -206,31 +252,26 @@ class Tracker:
                     or (b.score < ACQUIRE and cost > 0.52)
                 ):
                     continue
+                # Do this before ranking. A sudden change of shape must earn
+                # a new confirmation, even if it persists for two frames.
+                if (
+                    not 0.68 < b.w / self.last.w < 1.47
+                    or not 0.72 < b.h / self.last.h < 1.39
+                ):
+                    continue
+                # Low scores may bridge small gaps but cannot walk away from
+                # the last strong detection one small step at a time.
+                ref = self.strong_box
+                if b.score < ACQUIRE and (
+                    math.dist(b.center, ref.center) > clamp(ref.h * 0.38, 14, 42)
+                    or not 0.75 < b.w / ref.w < 1.34
+                    or not 0.75 < b.h / ref.h < 1.34
+                ):
+                    continue
                 cost += 0.25 * abs(math.log(b.w / self.last.w))
             value = b.score - 0.65 * cost
             if value > rank:
                 best, rank = i, value
-        if best is None:
-            self.shape_jump = None
-        if best is not None and self.last:
-            b = boxes[best]
-            # A hand entering a box can double its width and move the centre.
-            jump = (
-                not 0.68 < b.w / self.last.w < 1.47
-                or not 0.72 < b.h / self.last.h < 1.39
-            )
-            if jump:
-                prev = self.shape_jump
-                self.shape_jump = b
-                if (
-                    not prev
-                    or math.dist(prev.center, b.center) > 14
-                    or not 0.82 < b.w / prev.w < 1.22
-                    or b.score < ACQUIRE
-                ):
-                    best = None
-            else:
-                self.shape_jump = None
         if best is None:
             self.window.append(0.0)
             if not self.locked:
@@ -240,6 +281,7 @@ class Tracker:
         self.window.append(b.score)
         if b.score >= ACQUIRE:
             self.strong = now
+            self.strong_box = b
         if not self.locked:
             self.hits = min(NEED, sum(s >= HOLD for s in self.window))
             self.locked = (
@@ -666,6 +708,14 @@ class FakeServo:
         self.value = None
 
 
+def check_coverage(phases, zoom_supported):
+    # Exclude warm-up (5 frames) and two ROI changes (12 frames each).
+    expected = (25, 18, 18) if zoom_supported else (85, 0, 0)
+    return all(
+        n >= math.ceil(0.8 * total) for n, total in zip(phases, expected, strict=True)
+    )
+
+
 def camera_worker(b, yx, check):
     import cv2
     from libcamera import Transform
@@ -705,6 +755,9 @@ def camera_worker(b, yx, check):
         seq = stable = jpeg_count = valid_count = 0
         phases = [0, 0, 0]
         boxes_seen = [0, 0, 0]
+        reasons = Counter()
+        rejected = Counter()
+        runs = longest = streak = 0
         last_stamp = 0
         last_at = log_at = 0.0
         fps = 0.0
@@ -751,17 +804,13 @@ def camera_worker(b, yx, check):
             fresh = stamp > last_stamp and stamp > 0
             last_stamp = max(last_stamp, stamp)
             # libcamera SensorTimestamp on Linux uses CLOCK_BOOTTIME (ns).
-            age = (
-                (time.clock_gettime_ns(time.CLOCK_BOOTTIME) - stamp) / 1e9
-                if stamp
-                else 999.0
-            )
+            age = (sensor_clock_ns() - stamp) / 1e9 if stamp else 999.0
             roi = (
                 map_rect(crop_rect(full), rect_tuple(meta.get("ScalerCrop", full)))
                 if zoom
                 else (0, 0, W, H)
             )
-            boxes, n, note = decode(outputs, size, roi, yx)
+            boxes, n, note = decode(outputs, size, roi, yx, image)
             boxes = deduplicate(boxes)
             if not fresh or age > STALE or age < -0.05:
                 note = "STALE"
@@ -774,6 +823,13 @@ def camera_worker(b, yx, check):
             pick = tracker.step(boxes, at) if valid else None
             stable_now = valid and tracker.trusted
             stable += int(stable_now)
+            reasons[note] += 1
+            if valid:
+                rejected.update(bx.why for bx in boxes if bx.why)
+            if stable_now and not streak:
+                runs += 1
+            streak = streak + 1 if stable_now else 0
+            longest = max(longest, streak)
             valid_count += int(valid)
             phases[phase] += int(valid)
             boxes_seen[phase] += int(valid and bool(boxes))
@@ -795,6 +851,7 @@ def camera_worker(b, yx, check):
                 "box": [x.wire() for x in boxes],
                 "pick": pick,
                 "hits": tracker.hits,
+                "stats": [stable, valid_count, runs, longest],
                 "lock": stable_now,
                 "roi": roi,
                 "ms": round(age * 1000),
@@ -813,11 +870,14 @@ def camera_worker(b, yx, check):
             if check and seq >= 90:
                 print(
                     f"[CHECK] frames={seq} valid={valid_count} jpeg={jpeg_count} "
-                    f"confirmed={stable} servos=disabled full/zoom/back={phases} boxes={boxes_seen}",
+                    f"confirmed={stable} servos=disabled full/zoom/back={phases} boxes={boxes_seen} "
+                    f"runs={runs} longest={longest} frames_by_reason={dict(reasons)} rejected_boxes={dict(rejected)}",
                     flush=True,
                 )
-                if not valid_count or (b.zoom_supported and min(phases) < 1):
-                    raise RuntimeError("Нет корректных кадров IMX500")
+                if not check_coverage(phases, b.zoom_supported):
+                    raise RuntimeError(
+                        "Недостаточно свежих кадров IMX500 в одной из фаз"
+                    )
                 b.quit.set()
     finally:
         try:
@@ -1097,7 +1157,7 @@ footer{padding:13px 2px;display:flex;align-items:center;justify-content:space-be
 @media(max-width:940px){.panel:first-child{position:sticky;top:0;z-index:1}.img canvas{max-height:48vh;object-fit:contain}.panel:first-child>.strip:last-child{display:none}}
 </style></head>
 <body><main>
-<header><div class="brand"><svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="#67f5c6" stroke-width="2.4" stroke-linecap="round"><path d="M4 11V5h7M21 5h7v6M28 21v6h-7M11 27H4v-6"/><circle cx="16" cy="16" r="6"/><circle cx="16" cy="16" r="1"/></svg> PiCar X <b>Оптический стенд · 2.0.1</b></div>
+<header><div class="brand"><svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="#67f5c6" stroke-width="2.4" stroke-linecap="round"><path d="M4 11V5h7M21 5h7v6M28 21v6h-7M11 27H4v-6"/><circle cx="16" cy="16" r="6"/><circle cx="16" cy="16" r="1"/></svg> PiCar X <b>Оптический стенд · 2.1</b></div>
 <div class="tag" id="live">ПОДКЛЮЧЕНИЕ</div></header>
 <div class="layout"><div class="panel">
 <div class="strip"><strong id="sensor">IMX500 · 640 × 480</strong><span id="fps">· FPS</span><span id="num"># ·</span></div>
@@ -1129,7 +1189,7 @@ const $=id=>document.getElementById(id), ctx=$('screen').getContext('2d'), key='
 const client=Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
 const txt=(k,v)=>{$(k).textContent=v}, pct=n=>(n*100).toFixed(1)+'%', sign=n=>(n>0?'+':'')+n;
 const mint='#67f5c6', ice='#7cddff', gold='#ffca7a';
-const hints={CORNER:'Рамка обрезана с двух сторон. Покажи фигурку целиком в кадре.',EMPTY:'Сеть не выдала рамок. Попробуй приблизить фигурку или увеличить центр.',WEAK:'Есть слабые рамки. Жду 5 совпадений за 7 кадров, из них 2 от 48%.',SMALL:'Малая рамка. Попробуй увеличить центр.',SHAPE:'Геометрия не подходит для фигурки.',GEOMETRY:'Координаты вне кадра или перепутан порядок осей.',WARMUP:'Стабилизация после включения или смены области.',STALE:'Кадр устарел. Движение заблокировано.','NO TENSOR':'От камеры нет тензора IMX500.','OTHER CLASS':'Сеть вернула другой класс.',BOX:'Идёт подтверждение по соседним кадрам.'};
+const hints={WIDE:'Рамка слишком широкая. Возможен захват руки или фона.',DETAIL:'Мало резких границ внутри рамки. Проверь свет и смаз.',CORNER:'Рамка обрезана с двух сторон. Покажи фигурку целиком в кадре.',EMPTY:'Сеть не выдала рамок. Попробуй приблизить фигурку или увеличить центр.',WEAK:'Есть слабые рамки. Жду 5 совпадений за 7 кадров, из них 2 от 48%.',SMALL:'Малая рамка. Попробуй увеличить центр.',SHAPE:'Геометрия не подходит для фигурки.',GEOMETRY:'Координаты вне кадра или перепутан порядок осей.',WARMUP:'Стабилизация после включения или смены области.',STALE:'Кадр устарел. Движение заблокировано.','NO TENSOR':'От камеры нет тензора IMX500.','OTHER CLASS':'Сеть вернула другой класс.',BOX:'Идёт подтверждение по соседним кадрам.'};
 let viewFps=0, fpsTime=0, drawnCount=0, seenRev=-1, startedRev=-1, seq=0, last=0, latest={}, mine=false, busy=false, beat=0, waiting=false, actionId=0, notice='', until=0;
 function tell(t){notice=t;until=Date.now()+3000;txt('msg',t)}
 async function command(op,keepalive=false,reason="user"){
@@ -1241,8 +1301,8 @@ function show(a){
   txt('fps','Pi '+a.fps.toFixed(1)+' · Экран '+(viewFps?viewFps.toFixed(1):'·')+' FPS');txt('num','# '+String(a.seq).padStart(6,'0'));
   txt('age',a.ms+' мс');txt('sensor',(b.demo?'DEMO':'IMX500')+' · 640 × 480');
   txt('peak',a.box.length?pct(a.peak):'·');txt('hits',a.hits+' / 5');txt('count',a.box.length+' шт. · класс 0');
-  txt('extra',(b.zoom?'Центр':'Весь кадр')+' · '+a.size.join(' × ')+' · '+a.note+' · n='+a.n);
-  txt('phase',a.trusted?'Фигурка найдена':a.track?'Пауза · слабый сигнал':a.pick!==null?'Проверяю рамку':a.note==='CORNER'?'Край кадра':a.box.length?'Есть кандидаты':'Нет фигурки');
+  txt('extra',(b.zoom?'Центр':'Весь кадр')+' · '+a.size.join(' × ')+' · '+a.note+' · n='+a.n+(a.stats?' · Подтверждено '+a.stats[0]+'/'+a.stats[1]+' · Лучшая серия '+a.stats[3]:''));
+  txt('phase',a.trusted?'Фигурка найдена':a.track?'Пауза · слабый сигнал':a.pick!==null?'Проверяю рамку':a.note==='CORNER'?'Край кадра':a.note==='WIDE'?'Широкая рамка':a.note==='DETAIL'?'Мало деталей':a.box.length?'Есть кандидаты':'Нет фигурки');
   $('phase').style.color=a.trusted?mint:a.track?gold:ice;
   const z=a.pick!==null?a.box[a.pick]:null;
   if(z){
@@ -1389,7 +1449,7 @@ def start_thread(fn, *args):
 
 def run_local(opts):
     b = Bench(view=not opts.demo, demo=opts.demo)
-    print("[BENCH 2.0.1] P3 excluded", flush=True)
+    print("[BENCH 2.1] P3 excluded", flush=True)
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: b.quit.set())
     control = Control(b, FakeServo if b.demo else None)
@@ -1790,6 +1850,70 @@ def self_test():
             self.assertFalse(t.locked)
             self.assertFalse(t.trusted)
             self.assertIsNone(t.overlay(1.0))
+
+        def test_check_coverage(self):
+            self.assertTrue(check_coverage([25, 18, 18], True))
+            self.assertTrue(check_coverage([85, 0, 0], False))
+            self.assertFalse(check_coverage([25, 1, 18], True))
+            self.assertFalse(check_coverage([1, 0, 0], False))
+
+        def test_screen_examples(self):
+            for w, h, score, want in [
+                (154, 154, 0.730, "WIDE"),
+                (80, 127, 0.652, "BOX"),
+                (98, 206, 0.754, "BOX"),
+            ]:
+                xy = [0.25, 0.25, 0.25 + w / W, 0.25 + h / H]
+                boxes, _, why = decode(tensor(xy, score), (320, 320))
+                self.assertEqual(why, want)
+                t = Tracker()
+                for j in range(15):
+                    t.step(boxes, j / 20)
+                self.assertEqual(t.trusted, want == "BOX")
+
+        def test_detail_in_object_only(self):
+            data = tensor([0.25, 0.25, 0.5, 0.75], 0.99)
+            frame = np.random.default_rng(42).integers(
+                0, 255, (H, W, 3), dtype=np.uint8
+            )
+            frame[120:360, 160:320] = np.arange(160, dtype=np.uint8)[None, :, None]
+            self.assertEqual(decode(data, (320, 320), image=frame)[2], "DETAIL")
+            frame[120:360, 160:320] = np.random.default_rng(5).integers(
+                110, 121, (240, 160, 1), dtype=np.uint8
+            )
+            self.assertEqual(decode(data, (320, 320), image=frame)[2], "DETAIL")
+            frame[155:270, 220:237] = 210
+            self.assertEqual(decode(data, (320, 320), image=frame)[2], "BOX")
+
+        def test_weak_drift(self):
+            t = Tracker()
+            for i in range(5):
+                t.step([self.box], i / 20)
+            self.assertTrue(t.trusted)
+            for j in range(1, 6):
+                t.step([Box(50 + 12 * j, 130, 32, 79, 0.37)], 0.2 + j / 20)
+            self.assertFalse(t.trusted)
+            self.assertLessEqual(t.last.x, 80)
+
+        def test_shape_cannot_replace_lock(self):
+            t = Tracker()
+            for i in range(5):
+                t.step([self.box], i / 20)
+            new = Box(40, 130, 54, 80, 0.95)
+            for j in range(1, 5):
+                self.assertIsNone(t.step([new], 0.2 + j / 20))
+                self.assertFalse(t.trusted)
+            self.assertEqual(t.step([new, self.box], 0.45), 1)
+
+        def test_weak_does_not_pin_unconfirmed(self):
+            t = Tracker()
+            t.step([self.box], 0)
+            for j in range(1, 11):
+                t.step([Box(50, 130, 32, 79, 0.38)], j / 20)
+            self.assertIsNone(t.last)
+            other = Box(450, 100, 50, 90, 0.9)
+            self.assertEqual(t.step([other], 0.55), 0)
+            self.assertFalse(t.locked)
 
         def test_outlier_and_duplicates(self):
             t = Tracker()
