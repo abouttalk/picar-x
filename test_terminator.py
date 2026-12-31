@@ -60,6 +60,18 @@ class TestRobot(unittest.TestCase):
         m.set_shooter(True, 10)
         m.shooter_pwm.pulse_width_percent.assert_not_called()
 
+    def test_no_mode_defaults_to_sensors_even_if_legacy_env_is_set(self):
+        m.rt.power.available = False
+        with (patch.dict(os.environ,{"DRY_RUN":"0"}), patch.object(m,"init_hardware") as hw,
+              patch.object(m,"spawn") as spawn, patch.object(m,"run_camera") as run,
+              patch.object(m,"stage"), patch.object(m,"signal"), patch.object(m,"socket"),
+              patch.object(sys,"argv",["terminator.py"])):
+            m.main()
+        hw.assert_not_called()
+        spawn.assert_called_once_with(m.tof_reader_loop)
+        run.assert_called_once()
+        self.assertTrue(m.rt.check and m.DRY_RUN)
+
     def test_no_hardware_in_check(self):
         camera = mods["picamera2"].Picamera2.return_value
         imx = mods["picamera2.devices.imx500"].IMX500.return_value
@@ -95,14 +107,14 @@ class TestRobot(unittest.TestCase):
         driver.assert_not_called()
         hat.device.reset_mcu.assert_called_once_with()
         self.assertEqual(
-            [e.args[0] for e in hat.Servo.call_args_list], ["P1", "P0", "P2", "P3"]
+            [e.args[0] for e in hat.Servo.call_args_list], ["P1", "P0"]
         )
         self.assertEqual(
             [e.args[0] for e in hat.Servo.return_value.angle.call_args_list],
-            list(m.HOME),
+            list(m.HOME[:2]),
         )
         self.assertEqual(
-            [e.args[0] for e in hat.PWM.call_args_list], ["P4", "P13", "P12"]
+            [e.args[0] for e in hat.PWM.call_args_list], ["P13", "P12"]
         )
 
     @patch.object(m, "read_tof", return_value=(300, 11, 4.0, 0.1))
@@ -405,7 +417,7 @@ class TestRobot(unittest.TestCase):
 
     def test_public_cli_rejects_motion(self):
         with patch.object(m,"init_hardware") as hw, contextlib.redirect_stderr(io.StringIO()):
-            for argv in ([],["--bench"],["--release"],["--probe"]):
+            for argv in (["--drive"],["--bench"],["--release"],["--probe"]):
                 with patch.object(sys,"argv",["terminator.py",*argv]), self.assertRaises(SystemExit) as err:
                     m.main()
                 self.assertEqual(err.exception.code,2)
@@ -662,13 +674,11 @@ class TestRobot(unittest.TestCase):
                 self.frame(adopt=False)
                 m.movement_thread_loop()
             calls = m.shooter_pwm.pulse_width_percent.call_args_list
-            if dry:
-                self.assertEqual(calls, [])
-                self.assertTrue(any(e[1] for e in events))
-            else:
-                self.assertEqual([x.args[0] for x in calls], [m.SHOOTER_FIRE, 0])
-                self.assertLessEqual(sum(e[2] is not None for e in events)*.02, m.SHOOTER_MAX_ON_S)
-            self.assertFalse(events[-1][1] or events[-1][2])
+            self.assertEqual(calls, [])
+            self.assertFalse(any(e[1] or e[2] for e in events))
+            for axis in m.servos[2:]:
+                axis.angle.assert_not_called()
+            self.assertEqual(m.rt.pose[2:], m.HOME[2:])
             # A completed lock must not cause any chassis command before centre revalidation.
             self.assertTrue(any(e[0] == "ENGAGE" for e in events))
             if bench:
@@ -766,8 +776,83 @@ class TestRobot(unittest.TestCase):
                 self.assertFalse(self.frame().pulse)
             self.assertTrue(m.rt.sample.at(self.time))
 
+    @staticmethod
+    def pattern():
+        img = np.zeros((480,640,3),np.uint8)
+        img[:,::6] = 160
+        return img
+
+    def test_check_camera_only_agrees_with_bench(self):
+        self.scene()
+        m.rt.check = m.rt.vision_only = True
+        im = self.pattern()
+        observer = m.optics.Tracker()
+        seen = 0
+        for i,score in enumerate([.65,.40,.32,.70,.29,.53,.38,0,.74,.4]):
+            outputs = [np.array([[[.3,.15,.45,.6]]]), np.array([[score]]),
+                       np.array([[0]]), np.array([[int(score>0)]])]
+            self.imx.get_outputs.return_value = outputs
+            at = 5 + .05*i
+            observer.step(m.optics.decode(outputs,(320,320),image=im)[0],at)
+            self.pipe.update(at,self.imx,{"CnnOutputTensor":1},640,480,320,320,im)
+            self.assertEqual(observer.trusted, self.pipe.observer.trusted)
+            seen += int(observer.trusted)
+            self.assertEqual(m.rt.command.state,"CHECK")
+            self.assertFalse(m.rt.command.pulse or self.pipe.track.locked)
+        self.assertGreater(seen,2)
+        self.pipe.update(5.5,self.imx,{},640,480,320,320,im)
+        self.assertFalse(self.pipe.observer.trusted or self.pipe.observer.locked)
+
+    def test_reject_ambiguous_regions(self):
+        self.scene()
+        for box, roi, frame, why in [
+            ([0,.54,.21,1],None,None,"CORNER"),
+            ([0,0,.3,.7],(200,120,240,240),None,"CORNER"),
+            ([.25,.25,.50,.58],None,None,"WIDE"),
+            ([.25,.25,.50,.75],None,np.zeros((480,640,3),np.uint8),"DETAIL"),
+        ]:
+            self.imx.get_outputs.return_value = [np.array([[box]]),np.array([[.97]]),np.array([[0]])]
+            diag = m.Vision()
+            self.assertFalse(m.parse_detections(self.imx,{"CnnOutputTensor":1},640,480,320,320,
+                                                .56,None,diag,roi,frame))
+            self.assertEqual(diag.note,why)
+            self.assertFalse(diag.preview or diag.observations)
+
+    def test_bench_never_initializes_tracks_or_auxiliary_axes(self):
+        m.rt.bench = True
+        hat = mods["robot_hat"]
+        with patch.object(m,"track_driver") as tracks, patch.object(m.time,"sleep"), patch.object(m,"stage"):
+            m.init_hardware()
+        tracks.assert_not_called()
+        hat.device.reset_mcu.assert_not_called()
+        hat.PWM.assert_not_called()
+        self.assertEqual([c.args[0] for c in hat.Servo.call_args_list],["P1","P0"])
+        self.assertIsNone(m.shooter_pwm)
+        m.cleanup_hardware()
+
+    def test_sensor_mode_interlock(self):
+        m.rt.check=True
+        with self.assertRaises(RuntimeError):
+            m.init_hardware()
+        mods["robot_hat"].device.reset_mcu.assert_not_called()
+
+    def test_sensor_timestamp_window(self):
+        with patch.object(m.optics, "sensor_clock_ns", return_value=1_000_000_000):
+            m.check_sensor_age({"SensorTimestamp":960_000_000})
+            for stamp in (0, 5_000_000, 2_000_000_000):
+                with self.assertRaises(ValueError):
+                    m.check_sensor_age({"SensorTimestamp":stamp})
+
+    def test_blocked_and_no_return_get_different_reports(self):
+        for mm,label in ((105,"BLOCKED AT CURRENT ANGLE"),(8190,"INSUFFICIENT VALID READINGS")):
+            sample=m.Range(1,10,mm/10 if mm==105 else None,mm,0,3,11)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertFalse(m.report_tof([sample]*60))
+            self.assertIn(label,out.getvalue())
+            self.assertIn("start_over_mm=200",out.getvalue())
+
     def test_mock_camera_requirement(self):
-        for score, expected_error in ((0., True), (.53, True), (.92, False)):
+        for score, expected_error in ((0., True), (.47, True), (.53, False), (.92, False)):
             self.scene()
             self.frame(score)
             m.rt.armed = False
@@ -775,8 +860,8 @@ class TestRobot(unittest.TestCase):
             self.imx.get_input_size.return_value = (320, 320)
             camera = MagicMock()
             req = camera.capture_request.return_value
-            req.get_metadata.return_value = {"CnnOutputTensor":1}
-            img = np.zeros((480,640,3),np.uint8)
+            req.get_metadata.side_effect = lambda: {"CnnOutputTensor":1, "SensorTimestamp":m.optics.sensor_clock_ns()}
+            img = self.pattern()
             with patch.object(m, "stage"), patch.object(m.Pipeline, "publish"), \
                     patch.object(m, "shared_jpeg_bytes", b"jpg"), patch.object(m.cv2,"cvtColor",return_value=img):
                 m.run_camera(camera,self.imx)
@@ -1209,9 +1294,10 @@ class TestRobot(unittest.TestCase):
         self.imx.get_input_size.return_value = (320,320)
         cam = MagicMock()
         req = cam.capture_request.return_value
-        req.get_metadata.return_value = {"CnnOutputTensor":1, "ScalerCrop": (2,0,4052,3040)}
+        req.get_metadata.side_effect = lambda: {"CnnOutputTensor":1, "ScalerCrop": (2,0,4052,3040),
+                                                 "SensorTimestamp":m.optics.sensor_clock_ns()}
         with patch.object(m.Pipeline,"publish"), patch.object(m,"shared_jpeg_bytes",b"jpg"), \
-                patch.object(m.cv2,"cvtColor",return_value=np.zeros((480,640,3),np.uint8)):
+                patch.object(m.cv2,"cvtColor",return_value=self.pattern()):
             m.run_camera(cam,self.imx)
         self.assertEqual(req.release.call_count, 4*(12+60))
         self.assertEqual(self.imx.config["roi"], full)

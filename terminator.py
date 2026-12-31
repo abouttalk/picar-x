@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PiCar-X v5.6. Public snapshot for sensor checks and offline tests.
+"""PiCar-X v5.7. Public snapshot for sensor checks and offline tests.
 The public CLI does not start tracks or actuators. Use --vision-check,
 --vision-survey, --tof-check or --check on a configured Raspberry Pi.
 """
@@ -27,6 +27,7 @@ from collections import Counter, deque
 
 import cv2
 import numpy as np
+import camera_bench as optics
 import board
 import busio
 import adafruit_vl53l0x
@@ -115,8 +116,6 @@ SLOW_SPEED = 21.0
 YAW_RATE_COEFF = 1.45
 
 # Боевой модуль
-SHOOTER_STOP = 0.0
-SHOOTER_FIRE = 10.0
 LOCK_ON_FRAMES = 7
 LOCK_ERR_MAX = _env_num("LOCK_ERR_MAX", 0.13, 0.05, 0.30)
 GUN_ALIGN_TOL_DEG = 2.5
@@ -427,7 +426,7 @@ HUD_HTML = """<!doctype html>
   .warn b { color:var(--warn); } .bad b { color:var(--bad); } .ok b { color:var(--ok); }
 </style></head>
 <body>
-  <div class="hud-header">&#9660; TERMINATOR v5.6 / PiCar-X &#9660;</div>
+  <div class="hud-header">&#9660; TERMINATOR v5.7 / PiCar-X &#9660;</div>
   <div class="container"><img src="/video_feed" alt="video"></div>
   <div id="telemetry"></div>
 <script>
@@ -807,7 +806,7 @@ def draw_hud(img, hud):
         warn_y += 22
     _text(img, f"IMX {hud['vision']}  top {hud['top_class']}:{hud['top_score']:.3f}  "
           f"acquire {hud['acquire_threshold']:.2f}", (16, h - 12), C_CYAN, 0.37)
-    _text(img, "TERMINATOR v5.6", (w - 140, h - 12), C_GREY, 0.35)
+    _text(img, "TERMINATOR v5.7", (w - 140, h - 12), C_GREY, 0.35)
 
 
 # All timeouts use monotonic time. Position is a sent command, not encoder feedback.
@@ -1274,9 +1273,10 @@ class Vision:
     raw_box: tuple | None = None
     small: tuple | None = None
     target_peak: float = 0.0
+    observations: tuple = ()  # Passive check only, never motion input
 
 
-def parse_detections(imx500, metadata, width, height, in_w, in_h, threshold, anchor, diag=None, roi=None):
+def parse_detections(imx500, metadata, width, height, in_w, in_h, threshold, anchor, diag=None, roi=None, image=None):
     if diag is None:
         diag = Vision()
     if "CnnOutputTensor" not in metadata:
@@ -1284,35 +1284,12 @@ def parse_detections(imx500, metadata, width, height, in_w, in_h, threshold, anc
     outputs = imx500.get_outputs(metadata, add_batch=True)
     if outputs is None:
         return []
-    if len(outputs) < 3:
-        raise ValueError("RPK: expected boxes, scores and classes")
-    boxes = np.asarray(outputs[0][0], dtype=float)
-    scores = np.asarray(outputs[1][0], dtype=float).reshape(-1)
-    classes = np.asarray(outputs[2][0], dtype=float).reshape(-1)
+    boxes, scores, classes, padded = optics.unpack_outputs(outputs)
     diag.status = "EMPTY"
-    if boxes.size != 4 * len(scores) or len(classes) != len(scores):
-        raise ValueError(f"RPK shapes: {boxes.shape} {scores.shape} {classes.shape}")
-    if boxes.ndim == 1:
-        boxes = boxes.reshape(-1, 4)
-    elif boxes.shape == (4, len(scores)) and len(scores) != 4:
-        boxes = boxes.T
-    elif boxes.shape != (len(scores), 4):
-        raise ValueError(f"unsupported RPK box layout: {boxes.shape}")
-    n = len(scores)
-    if len(outputs) > 3:
-        count = np.asarray(outputs[3]).reshape(-1)
-        if count.size != 1 or not 0 <= count[0] <= n or int(count[0]) != count[0]:
-            raise ValueError("invalid detection count")
-        n = int(count[0])
-    diag.raw_count = n
+    n = diag.raw_count = len(scores)
     if not n:
-        # Padded slots are not detections, even if they contain nonzero values.
-        diag.note = "COUNT ZERO" if not np.any(scores > 0) else "COUNT ZERO / PADDED"
+        diag.note = "COUNT ZERO / PADDED" if padded else "COUNT ZERO"
         return []
-    if (not np.isfinite(scores[:n]).all() or np.any((scores[:n] < 0) | (scores[:n] > 1))
-            or not np.isfinite(classes[:n]).all() or not np.all(classes[:n] == np.floor(classes[:n]))
-            or not np.isfinite(boxes[:n]).all()):
-        raise ValueError("invalid RPK detection values")
     top = int(np.argmax(scores[:n]))
     diag.score, diag.cls = float(scores[top]), int(classes[top])
     ids = np.flatnonzero((classes[:n] == TARGET_CLASS_ID) & (scores[:n] > 0))
@@ -1329,7 +1306,10 @@ def parse_detections(imx500, metadata, width, height, in_w, in_h, threshold, anc
     # Normalize each box separately. Map passive survey crops back to the full HUD.
     if in_w <= 0 or in_h <= 0:
         raise ValueError("invalid IMX input size")
-    ids = ids[(scores[ids] >= min(threshold, PREVIEW_CONF)) | (ids == strongest)]
+    # Weak observations are available only to the passive, camera-only tracker.
+    floor = min(threshold, PREVIEW_CONF, 0.25) if rt.check else min(threshold, PREVIEW_CONF)
+    ids = ids[(scores[ids] >= floor) | (ids == strongest)]
+    observations = []
     pixels = np.max(boxes[ids], axis=1) > 1.5
     if np.any(pixels):
         boxes = boxes.copy()
@@ -1357,7 +1337,7 @@ def parse_detections(imx500, metadata, width, height, in_w, in_h, threshold, anc
         elif w >= MAX_BOX_WIDTH_FRAC * width or w * h > MAX_BOX_AREA_FRAC * width * height:
             reason = "TOO LARGE"
         else:
-            reason = ""
+            reason = optics.box_issue(x, y, w, h, (ox, oy, rw, rh), image, (width, height))
         if i == strongest:
             diag.box_wh = f"{w}x{h}"
             diag.note = reason or ("WEAK" if score < threshold else "SIZE OK")
@@ -1367,6 +1347,8 @@ def parse_detections(imx500, metadata, width, height, in_w, in_h, threshold, anc
                     and 0.65 < h / w < 5 and (diag.small is None or score > diag.small[-1])):
                 diag.small = box
             continue
+        if rt.check:
+            observations.append(optics.Box(x, y, w, h, score))
         if score >= PREVIEW_CONF and (diag.preview is None or score > diag.preview[-1]):
             diag.preview = box
         if score < threshold:
@@ -1380,6 +1362,8 @@ def parse_detections(imx500, metadata, width, height, in_w, in_h, threshold, anc
                 continue
             rank -= 0.32 * d / gate
         result.append((rank, box))
+    if observations:
+        diag.observations = tuple(optics.deduplicate(observations))
     if result:
         diag.status = "BOX"
     return result
@@ -1604,20 +1588,22 @@ def track_driver():
 
 
 def init_hardware():
-    global px, shooter_pwm, servos
-    from robot_hat import Servo, PWM, device
+    global px, servos
+    if rt.check:
+        raise RuntimeError("sensor checks cannot initialize hardware")
+    from robot_hat import Servo, device
 
     if not all(lo <= a <= hi for a, (lo, hi) in zip(HOME, LIMITS, strict=True)):
         raise ValueError("invalid servo center")
-    stage("HAT reset")
-    device.reset_mcu()
-    time.sleep(0.25)
-    shooter_pwm = PWM("P4")
-    shooter_pwm.freq(50)
-    shooter_pwm.pulse_width_percent(0)
-    px = track_driver()
+    if not rt.bench:
+        stage("HAT reset")
+        device.reset_mcu()
+        time.sleep(0.25)
+        px = track_driver()
+    # P2 and the stuck P3 never receive a centre command or an angle.
+    # Explicit --release can still zero their PWM without setting a position.
     axes = []
-    for pin, a in zip(AXIS_PINS, HOME, strict=True):
+    for pin, a in zip(AXIS_PINS[:2], HOME[:2], strict=True):
         if not running or rt.power.halt:
             raise RuntimeError("startup interrupted")
         stage(f"center {pin} {a}")
@@ -1772,15 +1758,9 @@ def watchdog_loop():
 
 
 def set_shooter(on, now):
-    # Keep the dry-run path electrically off even for a valid simulated request.
-    rt.simulated = bool(on and DRY_RUN)
-    if on and not DRY_RUN and running and not rt.bench and not rt.check:
-        if rt.pulse_start is None:
-            rt.pulse_start = now
-            shooter_pwm.pulse_width_percent(SHOOTER_FIRE)
-    elif rt.pulse_start is not None:
-        shooter_pwm.pulse_width_percent(SHOOTER_STOP)
-        rt.pulse_start = None
+    # Disabled while P3 is blocked. Even a legacy request cannot write PWM.
+    rt.simulated = False
+    rt.pulse_start = None
 
 
 def pulse_allowed(c, r, now, stationary):
@@ -1846,12 +1826,13 @@ def movement_thread_loop():
                 if not any(motors):
                     rt.stopped_at = clock()
                 rt.motors = motors
-            for i, (s, v) in enumerate(zip(servos, angles, strict=True)):
-                if v != gimbal.sent[i]:
-                    s.angle(v)
+            for i, servo in enumerate(servos[:2]):
+                if angles[i] != gimbal.sent[i]:
+                    servo.angle(angles[i])
             if angles[:2] != gimbal.sent[:2]:
                 rt.view = (*angles[:2], clock())
-            gimbal.sent = rt.pose = angles
+            gimbal.sent = angles
+            rt.pose = (*angles[:2], *rt.pose[2:])  # Never report a virtual axis as moved.
             if c.pulse:
                 current = rt.command
                 send = (pulse and current.burst == c.burst
@@ -1973,6 +1954,7 @@ class Pipeline:
         self.shape_pose = None
         self.survey_roi = None
         self.check_anchor = None
+        self.observer = optics.Tracker()
 
     def resume_navigation(self, now, r):
         # No side choices or clearance from before visual tracking can authorize motion.
@@ -1994,7 +1976,7 @@ class Pipeline:
             return 12.0 * math.sin(2 * math.pi * (age - 0.35) / 2.2)
         return 0.0
 
-    def update(self, now, imx, meta, w, h, in_w, in_h):
+    def update(self, now, imx, meta, w, h, in_w, in_h, image=None):
         global ROBOT_STATE, avoid_substate, target_locked
         if self.warm is None:
             self.warm = self.nav.since = now
@@ -2031,6 +2013,7 @@ class Pipeline:
                 self.check_anchor if rt.check else tr.anchor,
                 self.vision,
                 self.survey_roi if rt.survey and rt.check else None,
+                image,
             )
         except (ValueError, IndexError, TypeError, OverflowError) as ex:
             if self.last_diag != str(ex):
@@ -2048,6 +2031,10 @@ class Pipeline:
             if candidates:
                 box = max(candidates, key=lambda item: item[0])[1]
                 self.check_anchor = (box[4], box[5], box[3])
+            if self.vision.status in ("NO TENSOR", "BAD OUTPUT"):
+                self.observer = optics.Tracker()
+            else:
+                self.observer.step(self.vision.observations, now)
             reason = self.vision.status if rt.vision_only else r.quality(now)
         elif invalid:
             if tr.start is not None:
@@ -2140,7 +2127,7 @@ class Pipeline:
             or ((state, reason) != self.last_print and elapsed_print >= 1)
         ):
             print(
-                f"[v5.6] {state} {reason} | ToF {r.cm} raw {r.raw} "
+                f"[v5.7] {state} {reason} | ToF {r.cm} raw {r.raw} "
                 f"{r.quality(now)} code={r.code} n={r.count} | {self.fps:.1f} fps"
                 f" | IMX {self.vision.status} top {self.vision.cls}:{self.vision.score:.2f}"
                 f" n={self.vision.raw_count} {self.vision.note} {self.vision.box_wh} accepted {tr.score:.2f}"
@@ -2255,7 +2242,7 @@ class Pipeline:
                 pm.temp_c,
                 pm.throttled,
                 int(DRY_RUN),
-                "5.6",
+                "5.7",
                 r.serial,
                 r.ray if r.ray is not None else "",
                 hud["cam_tilt"],
@@ -2314,7 +2301,15 @@ def report_tof(samples, reference_cm=None):
         label = "CLEAR SAMPLE SET" if passed else "BLOCKED OR UNRELIABLE"
     close = sum(v <= AVOID_EMERGENCY_CM * 10 for v in good)
     free = sum(v > START_CM * 10 for v in good)
+    if reference_cm is None and not passed:
+        if len(good) < max(10, math.ceil(0.8 * len(values))):
+            label = "INSUFFICIENT VALID READINGS"
+        elif max(good) <= START_CM*10:
+            label = "BLOCKED AT CURRENT ANGLE"
+        else:
+            label = "INTERMITTENT CLEARANCE"
     print(f"[ToF] {label} usable={len(good)}/{len(samples)} close={close} clear={free} "
+          f"start_over_mm={START_CM*10:g} min_mm={min(good, default=None)} max_mm={max(good, default=None)} "
           f"median_mm={median(good) if good else None} raw_codes={dict(codes)} "
           f"signal_mcps={median(signal) if signal else None} "
           f"ambient_mcps={median(ambient) if ambient else None}", flush=True)
@@ -2399,6 +2394,16 @@ def run_camera(camera, imx):
         fail("no sustained target in any crop")
 
 
+def check_sensor_age(meta):
+    """Use the same sensor clock and units as the IMX500 bench on Linux."""
+    stamp = int(meta.get("SensorTimestamp", 0))
+    if stamp <= 0:
+        raise ValueError("missing SensorTimestamp")
+    age = (optics.sensor_clock_ns() - stamp) / 1e9
+    if not -0.05 <= age <= optics.STALE:
+        raise ValueError(f"camera frame age {age:.3f}s")
+
+
 def run_frames(camera, imx, rect=None, full=None):
     skip = 12 if rect else 0
     limit = 60 if rect else 120
@@ -2410,6 +2415,7 @@ def run_frames(camera, imx, rect=None, full=None):
     consecutive = 0
     anchor = None
     confirmed = False
+    confirmed_frames = 0
     statuses = Counter()
     peak = 0.0
     ranges = []
@@ -2441,7 +2447,9 @@ def run_frames(camera, imx, rect=None, full=None):
             if rect:
                 pipe.survey_roi = hud_roi(rect, meta.get("ScalerCrop", full), img.shape[1], img.shape[0])
             now = clock()
-            reason = pipe.update(now, imx, meta, img.shape[1], img.shape[0], in_w, in_h)
+            # A growing sequence number alone cannot detect a delayed queue.
+            check_sensor_age(meta)
+            reason = pipe.update(now, imx, meta, img.shape[1], img.shape[0], in_w, in_h, img)
             if not rt.armed:
                 stage("first frame")
             rt.armed = True
@@ -2465,7 +2473,10 @@ def run_frames(camera, imx, rect=None, full=None):
                 statuses[pipe.vision.status] += 1
                 previews += int(pipe.vision.preview is not None)
                 boxes += int(pipe.vision.status == "BOX")
-                # Passive consistency check, without commands or retained target memory.
+                # Distinguish a sustained visual observation from the controller's
+                # stricter consecutive-frame metric. No passive lock can drive.
+                confirmed_frames += int(pipe.observer.trusted)
+                confirmed |= pipe.observer.trusted
                 if pipe.track.bbox:
                     _, _, _, bh, cx, cy = pipe.track.bbox
                     same = (anchor and math.hypot(cx - anchor[0], cy - anchor[1])
@@ -2473,8 +2484,6 @@ def run_frames(camera, imx, rect=None, full=None):
                     consecutive = consecutive + 1 if same else 1
                     anchor = (cx, cy, bh)
                     longest = max(longest, consecutive)
-                    need = max(3, ACQUIRE_CONFIRM_FRAMES - (pipe.track.score >= CONF_FAST_ACQUIRE))
-                    confirmed |= consecutive >= need
                 else:
                     consecutive = 0
                     anchor = None
@@ -2486,7 +2495,7 @@ def run_frames(camera, imx, rect=None, full=None):
                     print(f"[CHECK] frames={frames} tensors={valid_ai} jpeg={len(shared_jpeg_bytes or b'')} "
                           f"peak_class_{TARGET_CLASS_ID}={peak:.3f} acquire={CONF_ACQUIRE:.2f} "
                           f"preview_frames={previews} frames_with_box={boxes} longest={longest} "
-                          f"target_confirmed={confirmed} motors={rt.motors} P4=OFF", flush=True)
+                          f"visual_frames={confirmed_frames} target_confirmed={confirmed} motors={rt.motors} P4=OFF", flush=True)
                     print(f"[IMX] counts={dict(statuses)} notes={dict(notes)} small_frames={small} "
                           f"best=(raw,WxH,note) {best} order={'YXYX' if BOX_ORDER_YX else 'XYXY'}", flush=True)
                     print(f"[HUD] SHAPE?={pipe.shape_seen}/{pipe.shape_checks} passive samples", flush=True)
@@ -2521,8 +2530,10 @@ def main():
     parser.add_argument("--reference-cm", type=int, choices=range(20, 151), metavar="20..150",
                         help="check a known distance with --tof-check or --check")
     args = parser.parse_args()
-    if not (args.vision_survey or args.vision_check or args.check or args.tof_check):
-        parser.error("Public build: choose a sensor check. Motion is disabled.")
+    if args.bench or args.probe:
+        parser.error("Public build: motion is disabled.")
+    if not (args.vision_survey or args.vision_check or args.tof_check):
+        args.check = True
     if args.reference_cm is not None and not (args.check or args.tof_check):
         parser.error("--reference-cm requires --check or --tof-check")
     if args.probe and not args.bench:
@@ -2536,10 +2547,7 @@ def main():
     rt.require_target = args.require_target
     rt.probe = args.probe
     rt.reference_cm = args.reference_cm
-    global DRY_RUN
     rt.check, rt.bench = args.check or args.tof_check or rt.vision_only, args.bench
-    if rt.check or rt.bench:
-        DRY_RUN = True
     # Stable across atomic replacement, no extra lock file or sudo-owned artifacts.
     with open(__file__, "rb") as owner, socket.socket(socket.AF_UNIX) as lock:
         fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2556,8 +2564,10 @@ def main():
                 mode = "TOF CHECK no HAT"
             elif rt.vision_only:
                 mode = "VISION SURVEY no HAT or ToF" if rt.survey else "VISION CHECK no HAT or ToF"
-            stage(f"v5.6 {mode} P4={'OFF' if DRY_RUN else 'ENABLED'} {HOME}")
+            stage(f"v5.7 {mode} P2/P3 excluded P4=OFF camera={HOME[:2]}")
             stage(boot_info())
+            if rt.check and not args.tof_check:
+                stage(f"Passive vision {optics.NEED}/7 acquire={optics.ACQUIRE} hold={optics.HOLD}")
             stage(f"IMX class={TARGET_CLASS_ID} preview={PREVIEW_CONF} acquire={CONF_ACQUIRE} "
                   f"maintain={CONF_MAINTAIN} ToF={'turret' if TOF_ON_TURRET else 'body'}")
             rt.power.start()
