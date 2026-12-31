@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 372" width="1240" height="372" role="img" aria-labelledby="title desc">
-<title id="title">PiCar-X | abouttalk</title>
+<title id="title">PiCar-X · Terminator | abouttalk</title>
 <desc id="desc">Вид сверху на гусеничную платформу. Лучи камеры показывают сектор обзора.</desc>
 <defs>
   <linearGradient id="bg" x2="1" y2="0.35"><stop stop-color="#0e141f"/><stop offset="1" stop-color="#142b36"/></linearGradient>
@@ -32,9 +32,9 @@
  <circle cy="-69" r="6" fill="#79f8cb"/><path d="M-49-6v41M49-6v41" stroke="#6391aa" stroke-width="4" stroke-dasharray="7 4"/>
 </g>
 <g font-family="monospace" font-size="16" letter-spacing="2" fill="#7cf0cd">
-  <path d="M63 62h32" stroke="#7cf0cd" stroke-width="3"/><text x="111" y="68">ABOUTTALK / ROBOTICS</text>
-  <text x="65" y="316" fill="#99b4ca" font-size="15">RPI 5   /   IMX500   /   VL53L0X</text>
+  <path d="M63 62h32" stroke="#7cf0cd" stroke-width="3"/><text x="111" y="68">ABOUTTALK   /   TERMINATOR</text>
+  <text x="65" y="316" fill="#99b4ca" font-size="16">RASPBERRY PI 5   /   IMX500   /   VL53L0X</text>
 </g>
 <g font-family="Arial, sans-serif"><text x="54" y="190" font-size="116" font-weight="700" letter-spacing="-6" fill="#f5f8fa">PiCar<tspan fill="#70f1c9">-X</tspan></text>
-<text x="63" y="243" fill="#c3d4df" font-size="28">Зрение и навигация на гусеницах</text></g>
+<text x="63" y="243" fill="#c3d4df" font-size="28">Машинное зрение и навигация</text></g>
 </svg>

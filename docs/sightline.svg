@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="384" viewBox="0 0 1200 384" role="img" aria-labelledby="title desc">
+<title id="title">Направление обзора и курс шасси</title>
+<desc id="desc">Вид сверху. Гусеницы не меняют положения. При повороте камеры к фигурке справа дальномер больше не видит ножку стола впереди. Перед движением контроллер снова проверяет центр.</desc>
+<defs>
+  <pattern id="grid" patternUnits="userSpaceOnUse" width="25" height="25"><path d="M25 0H0V25" fill="none" stroke="#8bb3ce" opacity=".12"/></pattern>
+  <pattern id="tread" patternUnits="userSpaceOnUse" width="22" height="9"><rect width="22" height="9" fill="#263b50"/><path d="M0 0l11 4 11-4" stroke="#83a7bd" fill="none"/></pattern>
+  <linearGradient id="view" x1="0" y1="1" x2="0" y2="0"><stop stop-color="#63fad1" stop-opacity=".45"/><stop offset="1" stop-color="#50cecf" stop-opacity=".06"/></linearGradient>
+  <g id="scene">
+    <rect x="14" y="66" width="372" height="256" rx="10" fill="#101e2c"/>
+    <rect x="14" y="66" width="372" height="256" fill="url(#grid)"/>
+    <path d="M200 76V305" stroke="#95b4c9" stroke-width="2" stroke-dasharray="6 6"/>
+    <g transform="translate(200 245)">
+      <rect x="-47" y="-30" width="94" height="77" rx="10" fill="#1e394c" stroke="#81a0b5"/>
+      <rect x="-58" y="-40" width="22" height="104" rx="7" fill="url(#tread)" stroke="#a6bdca"/>
+      <rect x="36" y="-40" width="22" height="104" rx="7" fill="url(#tread)" stroke="#a6bdca"/>
+      <rect x="-29" y="-27" width="58" height="81" rx="6" fill="#192d40" stroke="#6889a7"/>
+      <path d="M-10 36L0 26 10 36M-10 46L0 36 10 46" stroke="#b3d0e0" stroke-width="3" fill="none"/>
+      <circle r="24" fill="#131e2c" stroke="#7ca2bb" stroke-width="2"/>
+    </g>
+    <rect x="179" y="91" width="42" height="42" rx="5" fill="#4d372d" stroke="#ffba70" stroke-width="2"/>
+    <path d="M180 111l19-19m-18 33 33-33m-28 40 34-34m-20 34 20-20m-6 20 6-6" stroke="#ffc380" opacity=".55" stroke-width="2"/>
+    <g transform="translate(313 132)" fill="#e6eef4">
+      <circle cy="-15" r="7"/><path d="M-6-6H6L14 1V9H10L8 2V21H2V10H-2V21H-8V2L-10 9H-14V1Z"/>
+    </g>
+  </g>
+  <g id="head">
+    <rect x="-26" y="-17" width="52" height="32" rx="6" fill="#10383a" stroke="#77efce" stroke-width="2"/>
+    <rect x="-14" y="-24" width="28" height="9" rx="2" fill="#68f1c9"/>
+    <circle r="9" fill="#0b1a27" stroke="#c1fff0" stroke-width="2"/>
+    <circle r="3" fill="#7af6ce"/>
+  </g>
+  <g id="front">
+    <path d="M200 223L150 134H250Z" fill="url(#view)" stroke="#7df6cf" stroke-opacity=".42"/>
+    <path d="M200 223V134" stroke="#70f5c9" stroke-width="3"/>
+    <circle cx="200" cy="134" r="5" fill="#f7c68b"/>
+    <use xlink:href="#head" transform="translate(200 245)"/>
+  </g>
+</defs>
+<rect width="1200" height="384" rx="20" fill="#0d1724"/>
+<g font-family="Arial, sans-serif" fill="#f1f7fb" font-size="24" font-weight="bold">
+  <text x="26" y="44"><tspan fill="#72ecc8">01</tspan><tspan dx="16">Прямо по курсу</tspan></text>
+  <text x="426" y="44"><tspan fill="#72ecc8">02</tspan><tspan dx="16">Поворот камеры</tspan></text>
+  <text x="826" y="44"><tspan fill="#72ecc8">03</tspan><tspan dx="16">Проверка центра</tspan></text>
+</g>
+<use xlink:href="#scene"/><use xlink:href="#front"/>
+<g transform="translate(400)">
+  <use xlink:href="#scene"/>
+  <path d="M216 229L263 93 361 191Z" fill="url(#view)" stroke="#7df6cf" stroke-opacity=".45"/>
+  <path d="M216 229L296 149" stroke="#76f4cd" stroke-width="3"/>
+  <path d="M296 121V105H311M320 105H334V121M334 146V162H320M311 162H296V146" stroke="#76f4cd" stroke-width="2.5" fill="none"/>
+  <use xlink:href="#head" transform="translate(200 245) rotate(45)"/>
+</g>
+<g transform="translate(800)">
+  <use xlink:href="#scene"/><use xlink:href="#front"/>
+  <path d="M254 193Q232 170 208 170M219 161L208 170 219 179" fill="none" stroke="#c8e4fa" stroke-width="2.5"/>
+</g>
+<g font-family="Arial, sans-serif" font-size="21" fill="#c1d5e3" text-anchor="middle">
+  <text x="200" y="360">Впереди ножка стола</text>
+  <text x="600" y="360">Дальномер смотрит вправо</text>
+  <text x="1000" y="360">Препятствие всё ещё на пути</text>
+</g>
+</svg>
